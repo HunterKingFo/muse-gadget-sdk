@@ -16,6 +16,10 @@
 
 
 #include "voice_player.h"
+#include "sdkconfig.h"
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+#include <stdatomic.h>
+#endif
 #include "voice_board.h"
 
 #include "esp_heap_caps.h"
@@ -45,6 +49,9 @@ static TaskHandle_t s_task;
 static volatile bool s_active;
 static volatile bool s_ended;
 static volatile bool s_started;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+static atomic_bool s_prebuffer_released;
+#endif
 
 // 16 kHz mono to 48 kHz stereo 32-bit, by linear interpolation. `last`
 // carries the previous sample across chunks.
@@ -71,7 +78,11 @@ static void player_task(void *arg) {
     }
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        while (s_active && !s_ended && xStreamBufferBytesAvailable(s_buf) < PREBUFFER_BYTES) {
+        while (s_active && !s_ended
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+               && !atomic_load(&s_prebuffer_released)
+#endif
+               && xStreamBufferBytesAvailable(s_buf) < PREBUFFER_BYTES) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
         if (s_active) voice_board_amp(true);
@@ -118,10 +129,19 @@ void voice_player_begin(void) {
     xStreamBufferReset(s_buf);
     s_ended = false;
     s_started = false;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    atomic_store(&s_prebuffer_released, false);
+#endif
     s_active = true;
     xEventGroupClearBits(s_events, BIT_IDLE);
     xTaskNotifyGive(s_task);
 }
+
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+void voice_player_release_prebuffer(void) {
+    atomic_store(&s_prebuffer_released, true);
+}
+#endif
 
 esp_err_t voice_player_write(const int16_t *pcm, size_t samples) {
     const uint8_t *p = (const uint8_t *)pcm;
@@ -154,4 +174,8 @@ bool voice_player_started(void) {
 
 size_t voice_player_queued(void) {
     return s_buf ? xStreamBufferBytesAvailable(s_buf) / sizeof(int16_t) : 0;
+}
+
+size_t voice_player_room(void) {
+    return s_buf && s_active && !s_ended ? xStreamBufferSpacesAvailable(s_buf) / sizeof(int16_t) : 0;
 }

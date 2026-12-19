@@ -1,0 +1,3 @@
+# Apply after sdkconfig.defaults, sdkconfig.xh-s3e-voice and
+# sdkconfig.muse-wakeword. Fit 2 MiB app slots without reducing the OLED font.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y

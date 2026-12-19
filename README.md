@@ -1,3 +1,6 @@
+> **XH-S3E-AI V1.0 社群移植版 v11**：適用 ESP32-S3＋128×64 SSD1306 OLED。
+> [硬體腳位、按鍵與編譯說明](esp32/XH-S3E-V11.md)｜非 Meta 官方支援板型。
+
 <!--
 Copyright (c) Meta Platforms, Inc. and affiliates.
 

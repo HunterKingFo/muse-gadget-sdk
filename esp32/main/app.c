@@ -38,6 +38,15 @@
 #endif
 #include "esp_random.h"
 #include "esp_timer.h"
+#if CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306 && CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI && \
+    !CONFIG_HOMEHUB_DEVICE_KEY_AUTH && !CONFIG_HOMEHUB_DAILY_WAKE && !CONFIG_MUSE_APP_VIEW
+#define XH_DISPLAY_SNTP_ONLY 1
+#include "esp_event.h"
+#include "esp_netif_sntp.h"
+#include "esp_sntp.h"
+#else
+#define XH_DISPLAY_SNTP_ONLY 0
+#endif
 #include "esp_system.h"
 #include "esp_attr.h"
 #include "bootloader_common.h"   // bootloader_common_ota_select_valid()
@@ -172,6 +181,69 @@
 #endif
 
 static const char *TAG = "link.app";
+
+/* XH display clock begin */
+#if XH_DISPLAY_SNTP_ONLY
+static portMUX_TYPE s_xh_wall_lock = portMUX_INITIALIZER_UNLOCKED;
+static int64_t s_xh_display_wall_us;
+static int64_t s_xh_display_synced_at_us;
+
+// A documented ESP-IDF override of the default SNTP hook. Keep unauthenticated
+// network time strictly for the OLED: never touch the system clock or NVS.
+void sntp_sync_time(struct timeval *tv) {
+    if (tv->tv_sec < 1704067200LL || tv->tv_sec >= 4102444800LL ||
+        tv->tv_usec < 0 || tv->tv_usec >= 1000000) return;
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_xh_wall_lock);
+    s_xh_display_wall_us = (int64_t)tv->tv_sec * 1000000LL + tv->tv_usec;
+    s_xh_display_synced_at_us = now;
+    portEXIT_CRITICAL(&s_xh_wall_lock);
+    esp_sntp_set_sync_status(SNTP_SYNC_STATUS_COMPLETED);
+    ESP_LOGI(TAG, "OLED display clock synchronized");
+}
+
+static void xh_display_sntp_on_ip(void *arg, esp_event_base_t base, int32_t id, void *data) {
+    (void)arg;
+    (void)data;
+    if (base != IP_EVENT || id != IP_EVENT_STA_GOT_IP) return;
+    static bool started; // The default event-loop task owns this flag.
+    esp_err_t err;
+    if (started) {
+        err = esp_netif_sntp_start(); // restart the same service on reconnect
+    } else {
+#if CONFIG_LWIP_SNTP_MAX_SERVERS >= 2
+        esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(2,
+            ESP_SNTP_SERVER_LIST(CONFIG_HOMEHUB_SNTP_SERVER, "time.cloudflare.com"));
+#else
+        esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_HOMEHUB_SNTP_SERVER);
+#endif
+        cfg.wait_for_sync = false; // no waiter; the override stores the sample
+        err = esp_netif_sntp_init(&cfg);
+        started = err == ESP_OK;
+    }
+    if (err != ESP_OK) ESP_LOGW(TAG, "OLED display SNTP: %s", esp_err_to_name(err));
+}
+
+static void xh_display_sntp_register(void) {
+    if (esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, xh_display_sntp_on_ip, NULL) != ESP_OK)
+        ESP_LOGW(TAG, "OLED clock IP hook unavailable");
+}
+#endif
+
+#if CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306 && CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+time_t xh_dash_display_time(void) {
+#if XH_DISPLAY_SNTP_ONLY
+    portENTER_CRITICAL(&s_xh_wall_lock);
+    const int64_t wall = s_xh_display_wall_us;
+    const int64_t anchor = s_xh_display_synced_at_us;
+    portEXIT_CRITICAL(&s_xh_wall_lock);
+    const int64_t now = esp_timer_get_time();
+    if (wall && now >= anchor) return (time_t)((wall + now - anchor) / 1000000);
+#endif
+    return time(NULL);
+}
+#endif
+/* XH display clock end */
 static const char *HEARTBEAT_TAG = "link.heartbeat";
 
 #define WIFI_CONNECT_TIMEOUT_MS 60000
@@ -7208,6 +7280,9 @@ void app_run(void) {
 #endif
 
     wifi_mgr_init();
+#if XH_DISPLAY_SNTP_ONLY
+    xh_display_sntp_register();
+#endif
     heap_snapshot("after wifi_mgr_init");
 #if CONFIG_HOMEHUB_DEVICE_KEY_AUTH
     // SNTP plus the NVS time floor, for attestation checks.

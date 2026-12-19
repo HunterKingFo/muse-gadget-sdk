@@ -27,13 +27,14 @@ menu "Muse wake word"
         bool "Compile in hands-free wake word support"
         depends on SPIRAM && !MUSE_UI_FREEINK
         depends on MUSE_ENABLED || !MUSE_GADGET_BLE_AUDIO
-        # Screenless Link voice boards: only those whose status light shows
-        # that it's listening (an LED ring or the reSpeaker Lite's LED).
-        depends on MUSE_ENABLED || HOMEHUB_LED_BACKEND_VOICE_RING || HOMEHUB_LED_BACKEND_RESPEAKER_LITE || HOMEHUB_LED_BACKEND_XVF3800 || HOMEHUB_LED_BACKEND_SATELLITE1
+        # Link boards supported by the voice task. XH wakes its OLED and
+        # routes detection to the existing realtime call, not a voice note.
+        depends on MUSE_ENABLED || HOMEHUB_LED_BACKEND_VOICE_RING || HOMEHUB_LED_BACKEND_RESPEAKER_LITE || HOMEHUB_LED_BACKEND_XVF3800 || HOMEHUB_LED_BACKEND_SATELLITE1 || (HOMEHUB_VOICE_BOARD_XH_S3E_AI && MUSE_REALTIME_VOICE)
         default n
         help
             Saying "Hey Muse" starts the same voice note as holding the
-            talk button. This only compiles the feature in: listening also
+            talk button on supported note boards, or an XH-S3E realtime call.
+            This only compiles the feature in: listening also
             needs the opt-in on the device itself (Settings > Sound, the
             quick menu, or "wake.on" over serial, which the web flasher's
             Device settings sends), so flashing this firmware never starts
@@ -41,7 +42,7 @@ menu "Muse wake word"
             it; the screenless reSpeaker XVF3800 and Satellite1 profiles
             compile it in, still off until that opt-in. On Link voice boards it isn't
             offered with the musegadgets BLE audio server (hands-free turns
-            go to Muse over Wi-Fi), and only on boards with a status light.
+            go to Muse over Wi-Fi), and is limited to supported display/light boards.
 
             While listening is on, the microphone and codecs stay
             powered, so a battery board doesn't rest them when its
@@ -57,7 +58,9 @@ menu "Muse wake word"
             includes the wake word) and ends with that speech, the talk
             button, or 15 s. A detection with no speech after it sends
             nothing; one followed by speech sends a voice note, so a
-            false trigger near conversation uploads one.
+            false trigger near conversation uploads one. XH-S3E instead opens a
+            new realtime call, discards the wake pre-roll, and sends microphone
+            audio only once the live session is ready.
 
             On a SenseCAP Watcher with the full UI the detector takes
             about 2.5 ms of CPU per 30 ms (8 to 9% of one core at

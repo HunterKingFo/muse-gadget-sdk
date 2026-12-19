@@ -139,6 +139,9 @@ bool sdk_token_console_command(const char *line) {
 #if CONFIG_HOMEHUB_VOICE && !CONFIG_MUSE_ENABLED
     // The bench volume (RAM only); the Muse boards' console has its own.
     if (voice_volume_word(line)) return true;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI && CONFIG_MUSE_REALTIME_VOICE
+    if (voice_barge_console(line)) return true;
+#endif
 #endif
 #if CONFIG_HOMEHUB_VOICE && CONFIG_MUSE_WAKEWORD_ENABLE && !CONFIG_MUSE_ENABLED
     // wake, wake.on and wake.off, and the status the web flasher reads.

@@ -859,6 +859,10 @@ menu "ESP32 Device SDK"
             depends on IDF_TARGET_ESP32C61
             select HOMEHUB_LED_MATRIX
 
+        config HOMEHUB_LED_BACKEND_XH_S3E_SSD1306
+            bool "XH-S3E-AI SSD1306 (128x64 text status)"
+            depends on IDF_TARGET_ESP32S3
+
         config HOMEHUB_LED_BACKEND_C3_SSD1306
             bool "ESP32-C3 0.42 inch SSD1306 OLED (72x40 text status)"
             depends on IDF_TARGET_ESP32C3
@@ -962,6 +966,10 @@ menu "ESP32 Device SDK"
 
         config HOMEHUB_VOICE_BOARD_SATELLITE1
             bool "FutureProofHomes Satellite1 (experimental)"
+            depends on IDF_TARGET_ESP32S3
+
+        config HOMEHUB_VOICE_BOARD_XH_S3E_AI
+            bool "XH-S3E-AI V1.0 discrete I2S"
             depends on IDF_TARGET_ESP32S3
 
         config HOMEHUB_VOICE_BOARD_WAVESHARE_154G

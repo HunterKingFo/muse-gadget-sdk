@@ -16,6 +16,7 @@
 
 #include "voice.h"
 
+#include <ctype.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,15 +38,23 @@
 #include "voice_board.h"
 #include "voice_muse_chat.h"
 #include "voice_player.h"
+#include "xh_dashboard.h"
 // "Hey Muse" on this (Link) voice path, through wake_word.c; the full UI
 // has its own glue (components/muse/muse_wakeword_glue.c).
 #define VOICE_WAKE_WORD (CONFIG_MUSE_WAKEWORD_ENABLE && !CONFIG_MUSE_ENABLED)
+#define XH_WAKE_CALL (VOICE_WAKE_WORD && CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI && CONFIG_MUSE_REALTIME_VOICE)
 #if VOICE_WAKE_WORD
 #include "wake_word.h"
 #endif
 #if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call.h"
 #include "muse_voice_call_core.h"
+#endif
+#if XH_WAKE_CALL && CONFIG_MUSE_VOICE_SOFTWARE_AEC
+#include "muse_aec.h"
+#include "xh_echo_diag.h"
+#include "xh_barge_duck.h"
+#include <math.h>
 #endif
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
 #include "mg_voice.h"
@@ -57,6 +66,30 @@
 #include "muse_vol_word.h"   // the bench volume's vol=, header-only
 
 static const char *TAG = "link.voice";
+
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+// Live emits snapshots of its current UTF-8 page, not raw text deltas.
+static void dashboard_caption(char previous[96], const char *text) {
+    if (!*text) return;
+    size_t have = strlen(previous), n = strlen(text), prefix = 0;
+    if (have && n <= have && !strncmp(previous, text, n)) return;
+    if (!strncmp(previous, text, have)) prefix = have;
+    if (!prefix && have && isalnum((unsigned char)previous[have - 1]) && isalnum((unsigned char)text[0])) {
+        char spaced[98];
+        snprintf(spaced, sizeof(spaced), " %s", text);
+        xh_dash_caption(spaced, true);
+    } else if (prefix < n) {
+        xh_dash_caption(text + prefix, true);
+    }
+    strlcpy(previous, text, 96);
+}
+
+void muse_chat_xh_note_observe(void (*observer)(const char *));
+static void dashboard_note_snapshot(const char *text) {
+    if (*text) xh_dash_caption(text, false);
+    else xh_dash_caption_clear();
+}
+#endif
 
 #define KEY_VOLUME          "voice_volume"
 #define DEFAULT_VOLUME      60
@@ -104,6 +137,54 @@ static atomic_bool s_ready;
 // The voice task runs a turn or a call over Wi-Fi (voice_wifi_busy).
 static atomic_bool s_wifi_turn;
 static atomic_int s_volume;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+typedef enum { XH_CUE_CONNECTED, XH_CUE_RECORDING, XH_CUE_ERROR } xh_cue_t;
+
+// A gentle, tapered triangle wave. Generate PCM through the same software
+// volume and single speaker owner as replies; never open the amp ourselves.
+static void dashboard_cue_segment(unsigned hz, unsigned duration_ms) {
+    static int16_t pcm[REPLY_CHUNK];
+    const unsigned total = duration_ms * VOICE_PLAYER_RATE / 1000;
+    const unsigned fade = VOICE_PLAYER_RATE / 250; // 4 ms each end
+    const uint32_t step = hz * 65536u / VOICE_PLAYER_RATE;
+    uint16_t phase = 0;
+    for (unsigned offset = 0; offset < total;) {
+        unsigned n = total - offset;
+        if (n > REPLY_CHUNK) n = REPLY_CHUNK;
+        for (unsigned j = 0; j < n; ++j) {
+            unsigned at = offset + j;
+            unsigned envelope = at < fade ? at : total - 1 - at < fade ? total - 1 - at : fade;
+            int triangle = (phase < 32768 ? phase : 65535 - phase) - 16384;
+            pcm[j] = hz ? (int16_t)(triangle * (int)envelope / (int)fade / 3) : 0;
+            phase += step;
+        }
+        if (voice_player_write(pcm, n) != ESP_OK) break;
+        offset += n;
+    }
+}
+
+// Voice task only, at a boundary where there is no reply to preserve.
+static bool dashboard_cue(xh_cue_t cue) {
+    if (atomic_load(&s_volume) <= 0) return false;
+    voice_player_begin();
+    switch (cue) {
+        case XH_CUE_CONNECTED:
+            dashboard_cue_segment(720, 34);
+            dashboard_cue_segment(1040, 44);
+            break;
+        case XH_CUE_RECORDING:
+            dashboard_cue_segment(1320, 48);
+            break;
+        case XH_CUE_ERROR:
+            dashboard_cue_segment(660, 46);
+            dashboard_cue_segment(0, 26);
+            dashboard_cue_segment(420, 66);
+            break;
+    }
+    voice_player_end();
+    return true;
+}
+#endif
 // A bench volume holds (vol=N, RAM only, never stored); the dial and
 // voice.configure end it.
 static atomic_bool s_vol_ram;
@@ -180,6 +261,10 @@ static size_t record(bool wake_triggered, size_t *held, bool *released) {
     size_t samples = 0;
     size_t limit = CAPTURE_MAX;
     int64_t stop_at = 0;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    bool shown_recording = false, note_cue_started = false;
+    int64_t note_cue_tail_until = 0;
+#endif
 #if VOICE_WAKE_WORD
     int64_t silent_since = 0;   // when the current quiet stretch started
     bool button = false;        // the talk button went down during a hands-free note
@@ -218,10 +303,38 @@ static size_t record(bool wake_triggered, size_t *held, bool *released) {
         // Turned off since the wake (even if on again): nothing more goes, and wifi_turn drops the note.
         if (wake_triggered && !wake_word_turn_wanted()) break;
 #endif
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+        // The real mic continues timing the note and its end while the local
+        // chime plays, but its acoustic leakage must not reach the transcript.
+        bool cue_suppressed = false;
+        if (note_cue_started) {
+            int64_t now = esp_timer_get_time();
+            if (!voice_player_wait(0)) {
+                cue_suppressed = true;
+            } else {
+                if (!note_cue_tail_until) note_cue_tail_until = now + 25000;
+                cue_suppressed = now < note_cue_tail_until;
+                if (!cue_suppressed) note_cue_started = false;
+            }
+        }
+        if (cue_suppressed) memset(chunk, 0, got * sizeof(*chunk));
+#endif
         muse_chat_turn_audio(chunk, got);
         samples += got;
         if (!stop_at) *held += got;
         led_status_set_level(peak / 12000.0f);
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+        xh_dash_mic(!cue_suppressed, cue_suppressed ? 0 : peak);
+        if (!shown_recording && *held >= VOICE_MIC_RATE * CAPTURE_MIN_MS / 1000) {
+            shown_recording = true;
+            xh_dash_caption_clear();
+            xh_dash_stage(XH_RECORDING);
+            note_cue_started = dashboard_cue(XH_CUE_RECORDING);
+        }
+        if (shown_recording && stop_at) xh_dash_stage(XH_SENDING);
+#else
+        xh_dash_mic(true, peak);
+#endif
 #if VOICE_WAKE_WORD
         if (wake_triggered && !button) {
             if (wake_word_voiced(chunk, got)) {
@@ -236,6 +349,7 @@ static size_t record(bool wake_triggered, size_t *held, bool *released) {
 #endif
     }
     voice_board_mic_stop();
+    xh_dash_mic(false, 0);
     *released = stop_at != 0;
     if (samples >= limit) ESP_LOGI(TAG, "capture limit reached");
     return samples;
@@ -243,7 +357,13 @@ static size_t record(bool wake_triggered, size_t *held, bool *released) {
 
 static bool fail(const char *why) {
     ESP_LOGW(TAG, "turn failed: %s", why);
+    xh_dash_mic(false, 0);
+    xh_dash_error(why);
+    xh_dash_stage(XH_ERROR);
     led_status_set_voice(LED_VOICE_ERROR);
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    dashboard_cue(XH_CUE_ERROR);
+#endif
     return false;
 }
 
@@ -266,10 +386,22 @@ static bool reply(void) {
         while ((ev = muse_chat_turn_event(text, sizeof(text))) != MUSE_CHAT_EV_NONE) {
             switch (ev) {
             case MUSE_CHAT_EV_HEARD:
+#if !CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
                 ESP_LOGI(TAG, "heard: %s", text);
+#else
+                ESP_LOGI(TAG, "note transcribed");
+#endif
+                xh_dash_stage(XH_THINKING);
                 led_status_set_voice(LED_VOICE_THINKING);
                 break;
+            case MUSE_CHAT_EV_SENT:
+                ESP_LOGI(TAG, "note acknowledged");
+                xh_dash_stage(XH_THINKING);
+                break;
             case MUSE_CHAT_EV_REPLY:
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+                if (*text) xh_dash_stage(XH_REPLY);
+#endif
                 if (!voice_player_started()) led_status_set_voice(LED_VOICE_BUFFERING);
                 break;
             case MUSE_CHAT_EV_DONE:
@@ -304,9 +436,16 @@ static bool reply(void) {
     ESP_LOGI(TAG, "reply: %.1fs of speech, %.1fs total", (double)played / VOICE_PLAYER_RATE,
              (esp_timer_get_time() - t0) / 1e6);
     if (incomplete[0]) return fail(incomplete);
+    xh_dash_caption_done();
+    xh_dash_stage(XH_IDLE);
     led_status_set_voice(LED_VOICE_IDLE);
     return false;
 }
+
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI && !CONFIG_MUSE_REALTIME_VOICE
+bool voice_can_barge_in(void) { return false; }
+void voice_request_barge_in(void) {}
+#endif
 
 #if CONFIG_MUSE_REALTIME_VOICE
 // How far the speaker runs behind the player's buffer (DMA), and how long the
@@ -325,6 +464,87 @@ static bool call_full_duplex(void) {
 #endif
 }
 
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+static atomic_bool s_can_barge, s_barge_button;
+
+bool voice_can_barge_in(void) {
+    return atomic_load(&s_can_barge);
+}
+
+void voice_request_barge_in(void) {
+    if (voice_can_barge_in()) atomic_store(&s_barge_button, true);
+}
+
+#if XH_WAKE_CALL && CONFIG_MUSE_VOICE_SOFTWARE_AEC
+static atomic_bool s_voice_barge_enabled = true;
+static atomic_bool s_aec_ready;
+// The only output is a one-second aggregate, over the USB console when
+// requested. No PCM, text, IDs or credentials are written or transmitted.
+static atomic_uint s_barge_diag_until;
+static atomic_bool s_barge_duck_enabled = true;
+#define XH_DIAG_LEN_MS 90000u
+#include "xh_barge_worker.inc"
+typedef struct {
+    unsigned frames, valid_ref, eligible, aec_runs, aec_us;
+    unsigned mic_n, clean_n, ref_n;
+    uint64_t mic_sum, clean_sum, ref_sum;
+} xh_barge_stats_t;
+
+static uint64_t xh_barge_energy(const int16_t *samples, size_t count) {
+    uint64_t sum = 0;
+    for (size_t i = 0; i < count; i++) {
+        const int32_t v = samples[i];
+        sum += (uint32_t)(v * v);
+    }
+    return sum;
+}
+
+static int xh_barge_db(uint64_t sum, unsigned n) {
+    return !sum || !n ? -100 : (int)lrintf(10.0f * log10f((float)sum / ((float)n * 1073741824.0f)));
+}
+
+static bool xh_barge_diag_active(void) {
+    const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    const uint32_t until = atomic_load(&s_barge_diag_until);
+    return until && (int32_t)(until - now) > 0;
+}
+#endif
+
+bool voice_barge_console(const char *line) {
+#if XH_WAKE_CALL && CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    if (!strcmp(line, "barge.duck.on") || !strcmp(line, "barge.duck.off")) {
+        const bool on = !strcmp(line, "barge.duck.on");
+        atomic_store(&s_barge_duck_enabled, on);
+        puts(on ? "@barge_duck enabled" : "@barge_duck off");
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(line, "barge.diag.on") || !strcmp(line, "barge.diag.off")) {
+        const bool on = !strcmp(line, "barge.diag.on");
+        atomic_store(&s_barge_diag_until, on ? ((uint32_t)(esp_timer_get_time() / 1000) + XH_DIAG_LEN_MS) : 0);
+        puts(on ? "@barge_diag enabled for 90 seconds" : "@barge_diag off");
+        fflush(stdout);
+        return true;
+    }
+#endif
+    if (strcmp(line, "barge") && strcmp(line, "barge.on") && strcmp(line, "barge.off"))
+        return false;
+#if XH_WAKE_CALL && CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    if (line[5] == '.') atomic_store(&s_voice_barge_enabled, !strcmp(line, "barge.on"));
+    const bool voice_requested = atomic_load(&s_voice_barge_enabled);
+    const bool aec_ready = atomic_load(&s_aec_ready);
+#else
+    if (!strcmp(line, "barge.on")) puts("@barge voice interruption not available; use volume keys");
+    const bool voice_requested = false, aec_ready = false;
+#endif
+    printf("@barge {\"voice_requested\":%s,\"aec_ready\":%s,\"interruptible\":%s}\n",
+           voice_requested ? "true" : "false", aec_ready ? "true" : "false",
+           voice_can_barge_in() ? "true" : "false");
+    fflush(stdout);
+    return true;
+}
+#endif
+
 // A realtime call, from a tap until it ends; a press (or the mute switch)
 // hangs up. The mic read paces the loop; the player's own task drains the
 // reply to the speaker.
@@ -337,6 +557,19 @@ static void run_call(void) {
     muse_vc_gate_init(&gate, duplex, CALL_TAIL_US);
     bool live = false, hung_up = false, ended = false;
     int64_t give_up = 0;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    char previous[96] = "";
+    char reason[96] = "";
+    bool mic_failed = false, reply_done_pending = false, drain_hold = false;
+    bool call_cue_started = false, call_player_started = false;
+    bool barge_pending = false;
+    int64_t barge_mic_hold_until = 0;
+    atomic_store(&s_can_barge, false);
+    atomic_store(&s_barge_button, false);
+    int64_t thinking_until = 0, caption_until = 0, queue_drained_since = 0;
+    xh_dash_stage(XH_CONNECTING);
+    xh_dash_mic(false, 0);
+#endif
     voice_player_stop();
     led_status_set_level(0);
     led_status_set_voice(LED_VOICE_THINKING);
@@ -344,33 +577,101 @@ static void run_call(void) {
         fail("microphone unavailable");
         return;
     }
+#if !CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
     voice_player_begin();
+#endif
+#if XH_WAKE_CALL && CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    // AEC feeds the local keyword detector only; the live uplink stays
+    // half-duplex, including on misalignment or AEC allocation failure.
+    static int16_t ref[CAPTURE_CHUNK];
+    muse_aec_t *aec = wake_word_enabled() ? muse_aec_start() : NULL;
+    bool keyword_running = aec && wake_word_start() && xh_kw_begin();
+    bool keyword_feeding = false;
+    bool duck_active = false;
+    xh_duck_t duck = {0};
+    voice_board_xh_set_duck(false);
+    unsigned aec_synced_blocks = 0;
+    bool diag_hook = false;
+    int64_t diag_after = 0;
+    xh_barge_stats_t diag = {0};
+    static xh_echo_diag_t echo_diag;
+    unsigned diag_last_ref = 0;
+    bool diag_has_ref = false;
+    if (keyword_running) wake_word_arm();
+    atomic_store(&s_aec_ready, false);
+#endif
     muse_voice_call_start();
     ESP_LOGI(TAG, "call: started (%s duplex)", duplex ? "full" : "half");
     while (!ended) {
         int peak = 0;
         size_t got = voice_board_mic_read(chunk, CAPTURE_CHUNK, &peak);
         int64_t now = esp_timer_get_time();
+#if XH_WAKE_CALL && CONFIG_MUSE_VOICE_SOFTWARE_AEC
+        unsigned ref_seq = 0;
+        const bool have_ref = aec && got == CAPTURE_CHUNK && voice_board_xh_aec_reference(ref, &ref_seq);
+#endif
         // The mute switch is read after the capture and before anything is
         // handed on: a chunk captured while the switch went on is dropped.
         bool muted = voice_board_muted();
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+        bool mic_sent = false;
+#endif
+#if !CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
         if (got && !muted && live && !hung_up && muse_vc_gate_mic_open(&gate, now)) {
             muse_voice_call_audio(chunk, got);
             led_status_set_level(peak / 12000.0f);
         }
+#endif
         muse_voice_call_ev_t ev;
         while (!ended && (ev = muse_voice_call_event(text, sizeof(text))) != MUSE_VOICE_CALL_EV_NONE) {
             switch (ev) {
             case MUSE_VOICE_CALL_EV_READY:
-                live = true;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+                // Await the local chime's amplifier tail before opening the
+                // uplink or touching the live audio FIFO. It keeps buffering
+                // independently and BOOT can still hang up during the chime.
+                if (!live) call_cue_started = dashboard_cue(XH_CUE_CONNECTED);
+#else
                 led_status_set_voice(LED_VOICE_LISTENING);
+#endif
+                live = true;
                 break;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+            case MUSE_VOICE_CALL_EV_HEARD:
+                if (barge_pending || now < barge_mic_hold_until) break;
+                thinking_until = now + 12000000LL;
+                caption_until = 0;
+                break;
+            case MUSE_VOICE_CALL_EV_REPLY_START:
+                if (barge_pending) break;
+                reply_done_pending = drain_hold = false;
+                queue_drained_since = 0;
+                previous[0] = 0;
+                xh_dash_caption_clear();
+                thinking_until = 0;
+                caption_until = now + 1600000LL;
+                break;
+            case MUSE_VOICE_CALL_EV_REPLY:
+                if (barge_pending) break;
+                dashboard_caption(previous, text);
+                thinking_until = 0;
+                caption_until = now + 1600000LL;
+                break;
+            case MUSE_VOICE_CALL_EV_REPLY_DRAINED:
+                if (barge_pending) break;
+                reply_done_pending = true;
+                queue_drained_since = 0;
+                break;
+#endif
             case MUSE_VOICE_CALL_EV_SAY_AGAIN:
                 // Push-to-talk calls only; this board has no caption to ask on.
                 ESP_LOGI(TAG, "call: Muse dropped the input");
                 break;
             case MUSE_VOICE_CALL_EV_ENDED:
                 ESP_LOGI(TAG, "call: %s", text);
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+                strlcpy(reason, text, sizeof(reason));
+#endif
                 ended = true;
                 break;
             default:
@@ -384,12 +685,21 @@ static void run_call(void) {
         if (!hung_up && (press || muted || !got)) {
             ESP_LOGI(TAG, "call: hanging up (%s)", press ? "press" : muted ? "muted" : "microphone failed");
             hung_up = true;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+            atomic_store(&s_can_barge, false);
+            mic_failed = !got && !press && !muted;
+            xh_dash_mic(false, 0);
+            if (!mic_failed) xh_dash_stage(XH_ENDED);
+#endif
             give_up = now + CALL_END_WAIT_US;
             muse_voice_call_end();
             voice_player_stop();
             led_status_set_voice(LED_VOICE_THINKING);
         }
         if (hung_up) {
+#if XH_WAKE_CALL && CONFIG_MUSE_VOICE_SOFTWARE_AEC
+            voice_board_xh_set_duck(false);
+#endif
             if (now > give_up) {
                 ESP_LOGW(TAG, "call: no word that it ended");
                 break;
@@ -397,28 +707,226 @@ static void run_call(void) {
             if (!got) vTaskDelay(pdMS_TO_TICKS(20));   // no mic to pace the loop
             continue;
         }
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+        if (!call_player_started) {
+            if (!live || (call_cue_started && !voice_player_wait(0))) continue;
+            voice_player_begin();
+            call_player_started = true;
+        }
+#endif
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+        bool playing = live && !barge_pending && now >= barge_mic_hold_until &&
+            voice_player_started() &&
+            (voice_player_queued() || muse_vc_gate_audible(&gate, now) || drain_hold);
+        const bool button_barge = atomic_exchange(&s_barge_button, false) && playing;
+        bool keyword_barge = false;
+#if XH_WAKE_CALL && CONFIG_MUSE_VOICE_SOFTWARE_AEC
+        // After any missing reference, refill the delay and clean frame
+        // before the keyword recognizer hears it again.
+        if (!have_ref) aec_synced_blocks = 0;
+        else if (aec_synced_blocks < 4) aec_synced_blocks++;
+        const bool aec_synced = aec_synced_blocks == 4;
+        atomic_store(&s_aec_ready, aec_synced);
+        if (!have_ref && aec) {
+            // Keep the AEC frame cadence even if the reference stalls, but
+            // never detect a keyword from unfiltered or only partly valid PCM.
+            if (got < CAPTURE_CHUNK) memset(chunk + got, 0, (CAPTURE_CHUNK - got) * sizeof(*chunk));
+            memset(ref, 0, sizeof(ref));
+        }
+        const bool diag_active = keyword_running && xh_barge_diag_active();
+        int64_t aec_start_us = diag_active ? esp_timer_get_time() : 0;
+        size_t cleaned = aec ? muse_aec_feed(aec, chunk, ref, CAPTURE_CHUNK) : 0;
+        unsigned aec_elapsed = diag_active ? (unsigned)(esp_timer_get_time() - aec_start_us) : 0;
+        bool feed = !button_barge && keyword_running && playing && aec_synced &&
+            atomic_load(&s_voice_barge_enabled) && wake_word_turn_wanted();
+        if (diag_active != diag_hook) {
+            diag = (xh_barge_stats_t){0};
+            diag_has_ref = false;
+            memset(&echo_diag, 0, sizeof(echo_diag));
+            atomic_store(&s_kw_scores, 0);
+            atomic_store(&s_kw_max, 0);
+            atomic_store(&s_kw_us, 0);
+            atomic_store(&s_kw_runs, 0);
+            atomic_store(&s_kw_drop, 0);
+            diag_hook = diag_active;
+            diag_after = now + 1000000;
+        }
+        if (diag_active && playing && have_ref) {
+            // Only correlate non-overlapping, consecutively sampled TX blocks.
+            if (!diag_has_ref || ref_seq - diag_last_ref != 2u)
+                memset(&echo_diag, 0, sizeof(echo_diag));
+            xh_echo_diag_feed(&echo_diag, chunk, ref, CAPTURE_CHUNK);
+            diag_last_ref = ref_seq;
+            diag_has_ref = true;
+        } else {
+            diag_has_ref = false;
+        }
+        if (diag_active && playing) {
+            diag.frames++;
+            diag.valid_ref += have_ref;
+            diag.eligible += feed;
+            if (cleaned) {
+                diag.aec_runs++;
+                diag.aec_us += aec_elapsed;
+            }
+            diag.mic_sum += xh_barge_energy(chunk, got);
+            diag.mic_n += got;
+            if (have_ref) {
+                diag.ref_sum += xh_barge_energy(ref, CAPTURE_CHUNK);
+                diag.ref_n += CAPTURE_CHUNK;
+            }
+            if (cleaned && aec_synced) {
+                diag.clean_sum += xh_barge_energy(muse_aec_output(aec), cleaned);
+                diag.clean_n += cleaned;
+            }
+        }
+        const bool can_duck = feed && atomic_load(&s_barge_duck_enabled);
+        const bool duck_now = xh_duck_update(&duck, now, can_duck,
+            can_duck ? xh_duck_power(ref, CAPTURE_CHUNK) : 0,
+            cleaned != 0, can_duck && cleaned ? xh_duck_power(muse_aec_output(aec), cleaned) : 0);
+        if (duck_now != duck_active) {
+            duck_active = duck_now;
+            voice_board_xh_set_duck(duck_now);
+            if (diag_active) puts(duck_now ? "@barge_duck down" : "@barge_duck restored");
+        }
+        if (feed != keyword_feeding) {
+            xh_kw_invalidate();
+            keyword_feeding = feed;
+        }
+        if (feed) {
+            keyword_barge = xh_kw_take() && wake_word_turn_wanted() &&
+                atomic_load(&s_voice_barge_enabled);
+            if (!keyword_barge && cleaned) xh_kw_feed(muse_aec_output(aec), cleaned, diag_active);
+        }
+        if (diag_active && (now >= diag_after || keyword_barge || button_barge)) {
+            if (diag.frames) {
+                xh_echo_result_t echo;
+                const bool estimated = diag_has_ref && xh_echo_diag_estimate(&echo_diag, &echo);
+                unsigned scores = atomic_exchange(&s_kw_scores, 0);
+                unsigned score_max = atomic_exchange(&s_kw_max, 0);
+                unsigned kw_us = atomic_exchange(&s_kw_us, 0);
+                unsigned kw_runs = atomic_exchange(&s_kw_runs, 0);
+                unsigned drops = atomic_exchange(&s_kw_drop, 0);
+                printf("@barge_diag blocks=%u ref=%u eligible=%u inferences=%u score_max=%u "
+                       "mic_db=%d clean_db=%d speaker_db=%d lag_ms=%d correlation=%u"
+                       " aec_us=%u kw_us=%u kw_drop=%u\n",
+                       diag.frames, diag.valid_ref, diag.eligible, scores, score_max,
+                       xh_barge_db(diag.mic_sum, diag.mic_n), xh_barge_db(diag.clean_sum, diag.clean_n),
+                       xh_barge_db(diag.ref_sum, diag.ref_n), estimated ? echo.lag_ms : -999,
+                       estimated ? echo.strength_1000 : 0,
+                       diag.aec_runs ? diag.aec_us / diag.aec_runs : 0,
+                       kw_runs ? kw_us / kw_runs : 0, drops);
+            }
+            diag = (xh_barge_stats_t){0};
+            diag_after = now + 1000000;
+        }
+#endif
+        if (button_barge || keyword_barge) {
+            atomic_store(&s_can_barge, false);
+            ESP_LOGI(TAG, "call: interrupt via %s", button_barge ? "volume keys" : "Hey Muse");
+            barge_pending = true;
+            barge_mic_hold_until = esp_timer_get_time() + CALL_TAIL_US;
+            voice_player_stop();
+            // Cancel/retire the old response on the SDK task. The reader
+            // won't hand anything to the player until that task's flush.
+            muse_voice_call_barge_in();
+            xh_dash_caption_clear();
+            xh_dash_mic(false, 0);
+            previous[0] = 0;
+            thinking_until = caption_until = 0;
+        } else {
+            atomic_store(&s_can_barge, playing);
+            if (got && !muted && live && call_player_started && !barge_pending &&
+                now >= barge_mic_hold_until && muse_vc_gate_mic_open(&gate, now) &&
+                (!drain_hold || duplex)) {
+                mic_sent = muse_voice_call_audio(chunk, got);
+                led_status_set_level(peak / 12000.0f);
+            }
+        }
+#endif
         // Move what has arrived to the player (up to 200 ms per pass).
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+        bool reply_fifo_empty = false;
+#endif
         for (int i = 0; i < 10; i++) {
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+            if (!barge_pending && voice_player_room() < REPLY_CHUNK) break;
+#endif
             bool flushed = false;
             size_t n = muse_voice_call_read(pcm, REPLY_CHUNK, &flushed);
             if (flushed) {
                 // The caller barged in: drop what the player still holds.
                 voice_player_begin();
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+                reply_done_pending = drain_hold = false;
+                queue_drained_since = 0;
+                if (barge_pending) {
+                    barge_pending = false;
+                    xh_dash_caption_clear();
+                }
+#endif
                 muse_vc_gate_flush(&gate, now);
             }
-            if (!n) break;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+            if (barge_pending) break;
+#endif
+            if (!n) {
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+                reply_fifo_empty = true;
+#endif
+                break;
+            }
             int64_t queued = (int64_t)voice_player_queued() * 1000000 / VOICE_PLAYER_RATE;
             muse_vc_gate_playout(&gate, pcm, n, now, queued + CALL_SPEAKER_LAG_US);
             voice_player_write(pcm, n);
         }
         if (live) {
-            led_status_set_voice(muse_vc_gate_mic_open(&gate, now) ? LED_VOICE_LISTENING : LED_VOICE_SPEAKING);
+            bool mic_open = muse_vc_gate_mic_open(&gate, now);
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+            if (reply_done_pending) {
+                const size_t pending = voice_player_queued();
+                if (!reply_fifo_empty || pending) {
+                    queue_drained_since = 0;
+                    drain_hold = true; // includes a complete reply below the initial prebuffer
+                    if (reply_fifo_empty) voice_player_release_prebuffer();
+                } else if (!queue_drained_since) {
+                    queue_drained_since = now;
+                }
+                // An emptied player queue can still have audio in its DMA.
+                if (queue_drained_since && mic_open &&
+                    now - queue_drained_since >= CALL_SPEAKER_LAG_US + CALL_TAIL_US) {
+                    xh_dash_caption_done();
+                    reply_done_pending = drain_hold = false;
+                }
+            }
+            mic_open = mic_open && (!drain_hold || duplex) &&
+                !barge_pending && now >= barge_mic_hold_until;
+            xh_dash_stage(!mic_open || now < caption_until ? XH_REPLY :
+                          now < thinking_until ? XH_THINKING : XH_LISTENING);
+            xh_dash_mic(mic_open && mic_sent, mic_open && mic_sent ? peak : 0);
+#endif
+            led_status_set_voice(mic_open ? LED_VOICE_LISTENING : LED_VOICE_SPEAKING);
         }
     }
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    atomic_store(&s_can_barge, false);
+    atomic_store(&s_barge_button, false);
+#endif
+#if XH_WAKE_CALL && CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    atomic_store(&s_aec_ready, false);
+    voice_board_xh_set_duck(false);
+    if (keyword_running) xh_kw_end();
+    if (diag_hook) memset(&echo_diag, 0, sizeof(echo_diag));
+    muse_aec_stop(aec);
+#endif
     voice_board_mic_stop();
+    xh_dash_mic(false, 0);
     led_status_set_level(0);
     if (ended && !hung_up) {
         // Muse ended it (a goodbye, say): let what it already said finish.
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+        if (live && !call_player_started) voice_player_begin();
+#endif
         bool flushed;
         size_t n;
         while ((n = muse_voice_call_read(pcm, REPLY_CHUNK, &flushed)) > 0) voice_player_write(pcm, n);
@@ -428,6 +936,22 @@ static void run_call(void) {
         }
     }
     voice_player_stop();
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    if (mic_failed) {
+        fail("microphone unavailable");
+    } else if (!ended || !live || !strcmp(reason, "CALL FAILED") ||
+               !strcmp(reason, "LOST CONNECTION TO MUSE")) {
+        if (hung_up && ended && !strcmp(reason, "CALL ENDED")) {
+            xh_dash_caption_done();
+            xh_dash_stage(XH_ENDED);
+        } else {
+            fail(*reason ? reason : "CALL TIMEOUT");
+        }
+    } else {
+        xh_dash_caption_done();
+        xh_dash_stage(XH_ENDED);
+    }
+#endif
     led_status_set_voice(LED_VOICE_IDLE);
 }
 #endif
@@ -655,10 +1179,14 @@ static bool wifi_turn(void) {
         }
 #endif
         ESP_LOGI(TAG, "press too short");
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+        if (!s_wake_triggered) return fail("CALL NOT READY");
+#endif
         led_status_set_voice(LED_VOICE_IDLE);
         return false;
     }
     ESP_LOGI(TAG, "recorded %.1fs", (double)samples / VOICE_MIC_RATE);
+    xh_dash_stage(XH_SENDING);
     led_status_set_voice(LED_VOICE_TRANSCRIBING);
     muse_chat_turn_end();
     return reply();
@@ -687,6 +1215,7 @@ static bool run_turn(void) {
 // button keeps its setup role otherwise.
 static bool on_press(bool pressed) {
     if (pressed) {
+        xh_dash_activity();
         if (!atomic_load(&s_ready) || voice_board_muted()) return false;
         // A pairing waiting for its confirmation takes the button (a press,
         // or a re-setup's hold): never push to talk meanwhile.
@@ -736,6 +1265,9 @@ static wake_wait_t wake_word_wait(void) {
                        : link_pairing_confirmation_required() ? "a pairing waits for its press"
                        : voice_board_muted()                  ? "muted"
                                                               : NULL;
+#if XH_WAKE_CALL
+    if (!held && !muse_voice_call_ready()) held = "live call not ready";
+#endif
     if (held != s_held) {
         s_held = held;
         if (held) ESP_LOGI(TAG, "wake word on, waiting: %s", held);
@@ -760,6 +1292,12 @@ static wake_wait_t wake_word_wait(void) {
             break;
         }
         if (!wake_word_enabled()) break;   // turned off: stop at once
+#if XH_WAKE_CALL
+        if (pressed_again(0)) {
+            out = WAKE_WAIT_PRESS;
+            break;
+        }
+#endif
         if (wake_word_feed(chunk, got)) {
             out = WAKE_WAIT_WAKE;
             break;
@@ -776,12 +1314,19 @@ static wake_wait_t wake_word_wait(void) {
             // Muted, unlinked or a pairing to confirm mid-listen: stop
             // listening and let the caller fall back to waiting for the button.
             if (!muse_chat_ready() || voice_board_muted() || link_pairing_confirmation_required()) break;
+#if XH_WAKE_CALL
+            if (!muse_voice_call_ready()) break;
+#endif
         }
     }
     wake_word_listening(false);
-    // A wake keeps the mic on and its pre-roll for the turn; anything else
-    // ends the listen, and the next one starts clean.
-    if (out != WAKE_WAIT_WAKE) {
+    // Only wake-to-note keeps the mic and pre-roll. XH's call starts a
+    // fresh capture; the wake phrase is never forwarded into the call.
+    bool keep_preroll = out == WAKE_WAIT_WAKE;
+#if XH_WAKE_CALL
+    keep_preroll = false;
+#endif
+    if (!keep_preroll) {
         voice_board_mic_stop();
         wake_word_reset();
     }
@@ -789,13 +1334,35 @@ static wake_wait_t wake_word_wait(void) {
 }
 #endif
 
+#if XH_WAKE_CALL
+// True consumes the vocal wake (including an ineligible call). False means
+// a real press arrived during inference or the mic handoff and owns this turn.
+static bool xh_dispatch_wake_call(void) {
+    if (pressed_again(0)) return false;
+    if (wake_word_turn_wanted() && !voice_board_muted() &&
+        !link_pairing_confirmation_required() && muse_chat_ready() &&
+        muse_voice_call_ready()) {
+        atomic_store(&s_wifi_turn, true);
+        ESP_LOGI(TAG, "wake word: starting realtime call");
+        run_call();
+        atomic_store(&s_wifi_turn, false);
+    }
+    return true; // Never let a wake fall through to the voice-note path.
+}
+#endif
+
 static void voice_task(void *arg) {
     if (voice_board_init() != ESP_OK || voice_player_init() != ESP_OK) {
         ESP_LOGE(TAG, "audio hardware unavailable; voice chat disabled");
+        xh_dash_error("audio hardware unavailable");
+        xh_dash_stage(XH_ERROR);
         vTaskSuspend(NULL);
         return;
     }
     voice_board_set_volume(atomic_load(&s_volume));
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    led_status_show_volume(atomic_load(&s_volume));
+#endif
     atomic_store(&s_ready, true);
     if (xTaskCreate(dial_task, "dial", 3072, NULL, 3, NULL) != pdPASS) {
         ESP_LOGW(TAG, "no memory for the dial");
@@ -819,6 +1386,12 @@ static void voice_task(void *arg) {
             continue;
         }
         bool wake = (w == WAKE_WAIT_WAKE);
+#if XH_WAKE_CALL
+        if (wake) {
+            if (xh_dispatch_wake_call()) continue;
+            wake = false; // A queued BOOT press keeps its tap/hold path.
+        }
+#endif
 #else
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
         if (!pressed_again(pdMS_TO_TICKS(100))) continue;
@@ -845,6 +1418,9 @@ void voice_init(void) {
     }
     atomic_store(&s_volume, load_volume());
     voice_chat_refresh();
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    muse_chat_xh_note_observe(dashboard_note_snapshot);
+#endif
     muse_chat_start();
 #if VOICE_WAKE_WORD
     // The saved opt-in and the pre-roll before the voice task starts (the
@@ -854,7 +1430,14 @@ void voice_init(void) {
 #endif
     // The stack is in PSRAM, so the task must not touch flash (NVS): pairing
     // needs an 8 KB internal block for its TLS task.
-    if (xTaskCreateWithCaps(voice_task, "voice", VOICE_TASK_STACK, NULL, 4, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+#if XH_WAKE_CALL && CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    BaseType_t created = xTaskCreatePinnedToCoreWithCaps(voice_task, "voice", VOICE_TASK_STACK,
+                                                        NULL, 4, NULL, 1, MALLOC_CAP_SPIRAM);
+#else
+    BaseType_t created = xTaskCreateWithCaps(voice_task, "voice", VOICE_TASK_STACK,
+                                            NULL, 4, NULL, MALLOC_CAP_SPIRAM);
+#endif
+    if (created != pdPASS) {
         ESP_LOGE(TAG, "failed to start voice chat");
         return;
     }

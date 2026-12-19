@@ -59,3 +59,12 @@ bool voice_board_echo_cancelled(void);
 
 // Dial detents since the last call: positive clockwise, zero without a dial.
 int voice_board_dial_steps(void);
+
+// XH only: 20 ms of actual post-gain 16 kHz speaker audio aligned to
+// the immediately preceding mic read. False if capture/reference is missing
+// or discontinuous; dst is usable only on true. Sequence identifies the
+// last 10 ms RX descriptor (consecutive full reads advance by 2).
+bool voice_board_xh_aec_reference(int16_t *dst, unsigned *eof_sequence);
+
+// XH only: temporary -6 dB playout request; never alters saved volume.
+void voice_board_xh_set_duck(bool active);

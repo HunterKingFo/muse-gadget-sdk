@@ -162,9 +162,19 @@ bool wake_word_feed(const int16_t *pcm, size_t frames) {
     muse_ww_ring_push(&s_preroll, pcm, frames);
     if (ww_runner_feed(s_runner, pcm, frames) != WW_EVENT_WAKE) return false;
     atomic_fetch_add(&s_wakes, 1);
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI && CONFIG_MUSE_REALTIME_VOICE
+    ESP_LOGI(TAG, "wake word heard: \"Hey Muse\"");
+#else
     ESP_LOGI(TAG, "wake word heard: \"Hey Muse\", listening for speech");
+#endif
     return true;
 }
+
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI && CONFIG_MUSE_VOICE_SOFTWARE_AEC
+void wake_word_score_observer(void (*fn)(void *, float), void *ctx) {
+    if (s_runner) ww_runner_set_score_hook(s_runner, fn, ctx);
+}
+#endif
 
 void wake_word_note_audio(const int16_t *pcm, size_t frames) {
     if (atomic_load(&s_ready) && pcm) muse_ww_ring_push(&s_preroll, pcm, frames);

@@ -46,3 +46,8 @@ void voice_assistant_state(uint8_t state);
 // A voice note over Wi-Fi is under way (recorded, going up, or its reply
 // playing) or a realtime call is on, until its teardown. Any task.
 bool voice_wifi_busy(void);
+
+// XH live playback only. UI/dial requests; the voice task owns cancellation.
+bool voice_can_barge_in(void);
+void voice_request_barge_in(void);
+bool voice_barge_console(const char *line);

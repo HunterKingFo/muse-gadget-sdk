@@ -96,3 +96,6 @@ void wake_word_listening(bool on);
 bool wake_word_disable(void);
 
 bool wake_word_console(const char *line);
+
+// Voice task only: diagnostic scalar scores, never microphone samples.
+void wake_word_score_observer(void (*fn)(void *, float), void *ctx);

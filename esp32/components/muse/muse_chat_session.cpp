@@ -147,6 +147,8 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 #define CAPTION_TEXT 1024                  /* a message's text, for captions timed to its speech */
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
 #define TEXT_MAX (32 * 1024)               /* the whole reply, kept for later review, in PSRAM */
+#elif CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+#define TEXT_MAX 1536                      /* the 128x64 dashboard keeps a longer reading window */
 #else
 #define TEXT_MAX CAPTION_TEXT
 #endif
@@ -1371,7 +1373,8 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
 #endif
     int64_t t0 = now_us();
     if (network_proxy_tls_connect(s_host, strlen(s_host), NOISE_PORT, &cfg, c.tls) != 1) {
-        snprintf(err, err_cap, "Can't reach %s", s_host);
+        strlcpy(err, "Can't reach ", err_cap);
+        strlcat(err, s_host, err_cap);
 #if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
         tls_resume_forget();   // never retry with a session that may be what failed
 #endif
@@ -2401,6 +2404,36 @@ static size_t whole_chars(const char *s, size_t n)
     return c >= 0xc0 && n - (lead - 1) < need ? lead - 1 : n;
 }
 
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+// Registered before the chat task begins. Publish only the session's filtered
+// visible assistant replies, never transcripts or unverified message rows.
+static void (*s_xh_note_observer)(const char *);
+extern "C" void muse_chat_xh_note_observe(void (*observer)(const char *))
+{
+    s_xh_note_observer = observer;
+}
+
+static void publish_xh_note()
+{
+    if (!s_xh_note_observer || s_turn.text || !s_turn.texts) return;
+    static char snapshot[TEXT_MAX];  // chat task only; callback consumes synchronously
+    size_t used = 0;
+    for (int i = 0; i < s_turn.nmsgs && used < sizeof(snapshot) - 1; ++i) {
+        const msg_t &m = s_turn.msgs[i];
+        if (!m.len || m.foreign || m.emptied) continue;
+        const char *full = s_turn.texts + i * TEXT_MAX;
+        if (!*full) continue;
+        if (used) snapshot[used++] = '\n';
+        size_t n = strnlen(full, sizeof(snapshot) - 1 - used);
+        n = whole_chars(full, n);
+        memcpy(snapshot + used, full, n);
+        used += n;
+    }
+    snapshot[used] = '\0';
+    s_xh_note_observer(snapshot);
+}
+#endif
+
 static void append_visible(msg_t &m, const char *text, size_t add)
 {
     if (s_turn.texts) {
@@ -2542,6 +2575,9 @@ static void forget_reply_text(int i)
     if (s_turn.texts) {
         s_turn.texts[i * TEXT_MAX] = '\0';
     }
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    publish_xh_note();
+#endif
     if (!s_reply_shown[0]) {
         return;
     }
@@ -2702,6 +2738,9 @@ static void message_done(int i, const char *final_text, bool row = false)
     if (m.len && m.tts == TTS_NONE) {
         m.tts = TTS_QUEUED;
     }
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    publish_xh_note();
+#endif
     ESP_LOGI(TAG, "message %s done (%u chars)", m.id, (unsigned)m.len);
 }
 
@@ -2711,6 +2750,9 @@ static void add_reply_text(int i, const char *text)
     msg_t &m = s_turn.msgs[i];
     mark(M_TEXT);
     append_text(m, text);
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    publish_xh_note();
+#endif
     show_reply_start(m);   /* ignored once the speech starts */
 }
 

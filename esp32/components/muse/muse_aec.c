@@ -78,8 +78,11 @@ muse_aec_t *muse_aec_start(void)
     a->mic_frame = heap_caps_aligned_alloc(16, AEC_FRAME * sizeof(int16_t), AEC_CAPS);
     a->ref_frame = heap_caps_aligned_alloc(16, AEC_FRAME * sizeof(int16_t), AEC_CAPS);
     a->out_frame = heap_caps_aligned_alloc(16, AEC_FRAME * sizeof(int16_t), AEC_CAPS);
+#if REF_CHUNKS > 0
     a->ref_delay = heap_caps_calloc(REF_FRAMES, sizeof(int16_t), AEC_CAPS);
-    if (!a->mic_frame || !a->ref_frame || !a->out_frame || !a->ref_delay) goto fail;
+    if (!a->ref_delay) goto fail;
+#endif
+    if (!a->mic_frame || !a->ref_frame || !a->out_frame) goto fail;
     ESP_LOGI(TAG, "software AEC ready: reference delay %u ms", (unsigned)(REF_CHUNKS * 20));
     return a;
 fail:
@@ -98,14 +101,26 @@ size_t muse_aec_feed(muse_aec_t *a, const int16_t *mic,
 {
     if (!a || !mic || !played) return 0;
     if (played_frames > MUSE_AUDIO_CHUNK) played_frames = MUSE_AUDIO_CHUNK;
+#if REF_CHUNKS > 0
     int16_t *old_ref = a->ref_delay + a->delay_slot * MUSE_AUDIO_CHUNK;
+#else
+    const int16_t *old_ref = played;
+#endif
     size_t offset = 0;
     size_t result = 0;
     while (offset < MUSE_AUDIO_CHUNK) {
         size_t take = AEC_FRAME - a->used;
         if (take > MUSE_AUDIO_CHUNK - offset) take = MUSE_AUDIO_CHUNK - offset;
         memcpy(a->mic_frame + a->used, mic + offset, take * sizeof(int16_t));
+#if REF_CHUNKS > 0
         memcpy(a->ref_frame + a->used, old_ref + offset, take * sizeof(int16_t));
+#else
+        // The XH caller already aligns TX/RX via their DMA timestamps.
+        size_t ref_take = offset < played_frames ? played_frames - offset : 0;
+        if (ref_take > take) ref_take = take;
+        if (ref_take) memcpy(a->ref_frame + a->used, old_ref + offset, ref_take * sizeof(int16_t));
+        if (ref_take < take) memset(a->ref_frame + a->used + ref_take, 0, (take - ref_take) * sizeof(int16_t));
+#endif
         a->used += take;
         offset += take;
         if (a->used == AEC_FRAME) {
@@ -114,8 +129,10 @@ size_t muse_aec_feed(muse_aec_t *a, const int16_t *mic,
             result = AEC_FRAME;
         }
     }
+#if REF_CHUNKS > 0
     memset(old_ref, 0, MUSE_AUDIO_CHUNK * sizeof(int16_t));
     memcpy(old_ref, played, played_frames * sizeof(int16_t));
     a->delay_slot = (a->delay_slot + 1) % REF_CHUNKS;
+#endif
     return result;
 }

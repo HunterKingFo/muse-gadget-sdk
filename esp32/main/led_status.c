@@ -15,6 +15,7 @@
  */
 
 #include "led_status.h"
+#include "xh_dashboard.h"
 #include "link_pairing.h"
 #include "muse_bootguard.h"
 #include "muse_local_press.h"
@@ -41,9 +42,13 @@
 #include "led_strip.h"
 #elif CONFIG_HOMEHUB_LED_BACKEND_XVF3800
 #include "xvf3800.h"
-#elif CONFIG_HOMEHUB_LED_BACKEND_C3_SSD1306
+#elif CONFIG_HOMEHUB_LED_BACKEND_C3_SSD1306 || CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306
 #include "driver/i2c_master.h"
 #include "pixel_font.h"
+#if CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306 && CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+#include "led_strip.h"
+#include "xh_status_rgb.h"
+#endif
 #elif CONFIG_HOMEHUB_DISPLAY
 #include "driver/gpio.h"
 #include "esp_heap_caps.h"
@@ -140,10 +145,21 @@ static const char *TAG = "link.led";
 // The XVF3800 owns the ring; this is only its logical size.
 #define RING_LEDS            12
 #define RING_CONNECTED_MS    3000
-#elif CONFIG_HOMEHUB_LED_BACKEND_C3_SSD1306
+#elif CONFIG_HOMEHUB_LED_BACKEND_C3_SSD1306 || CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306
 // ESP32-C3 with a 0.42 inch SSD1306 OLED on I2C: the status and the agent's
 // name as text, no status LED. The visible 72x40 pixels sit at column 30,
 // row 14 of the controller's 128x64 RAM (u8g2's 72x40 offsets).
+#if CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306
+#define OLED_NAME         "SSD1306 128x64"
+#define OLED_I2C_ADDR     0x3C
+#define OLED_PIN_SDA      41
+#define OLED_PIN_SCL      42
+#define OLED_I2C_FREQ_HZ  400000
+#define OLED_WIDTH        128
+#define OLED_HEIGHT       64
+#define OLED_COL_OFFSET   0
+#define OLED_ROW_OFFSET   0
+#else
 #define OLED_NAME         "SSD1306 72x40"
 #define OLED_I2C_ADDR     0x3C
 #define OLED_PIN_SDA      5
@@ -153,6 +169,7 @@ static const char *TAG = "link.led";
 #define OLED_HEIGHT       40
 #define OLED_COL_OFFSET   30
 #define OLED_ROW_OFFSET   14
+#endif
 #define OLED_PAGES        (OLED_HEIGHT / 8)
 #define OLED_ROW_SHIFT    (OLED_ROW_OFFSET % 8)
 #define OLED_FIRST_PAGE   (OLED_ROW_OFFSET / 8)
@@ -642,7 +659,7 @@ static bool led_hw_init(void) {
     ESP_LOGI(TAG, "LED status ready: XVF3800 12-LED ring (I2C 0x%02x)", XVF3800_I2C_ADDR);
     return true;
 }
-#elif CONFIG_HOMEHUB_LED_BACKEND_C3_SSD1306
+#elif CONFIG_HOMEHUB_LED_BACKEND_C3_SSD1306 || CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306
 // The LED task does all the drawing, so nothing here needs a lock.
 static i2c_master_dev_handle_t s_oled = NULL;
 // One bit per pixel, page-major like the SSD1306: bit 0 is the top row.
@@ -739,6 +756,56 @@ static void oled_draw_wrapped(int line, const char *text) {
     oled_draw_line(line + 1, rest, (int)strlen(rest));
 }
 
+#if CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306 && CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+#include "xh_dashboard.inc"
+
+// XH-S3E-AI V1.0 board's one onboard WS2812 (Xiaozhi board PR #2194).
+// Keep the OLED and RGB pixel on the same render task, with no extra
+// timer or competing writer. The RMT transaction on one pixel is short.
+static led_strip_handle_t s_xh_rgb;
+static uint32_t s_xh_rgb_committed = UINT32_MAX;
+static bool s_xh_rgb_failed;
+
+static void xh_rgb_init(void) {
+    const led_strip_config_t config = {
+        .strip_gpio_num = 48,
+        .max_leds = 1,
+        .led_model = LED_MODEL_WS2812,
+        .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
+    };
+    const led_strip_rmt_config_t rmt = {
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 10000000,
+        .mem_block_symbols = 48,
+    };
+    esp_err_t err = led_strip_new_rmt_device(&config, &rmt, &s_xh_rgb);
+    if (err == ESP_OK) {
+        if (led_strip_clear(s_xh_rgb) == ESP_OK) s_xh_rgb_committed = XH_RGB_OFF;
+        ESP_LOGI(TAG, "XH RGB status driver ready (GPIO48)");
+    } else {
+        s_xh_rgb = NULL;
+        ESP_LOGW(TAG, "XH RGB driver unavailable: %s", esp_err_to_name(err));
+    }
+}
+
+static void xh_rgb_render(led_state_t conn, xh_stage_t stage) {
+    if (!s_xh_rgb) return;
+    uint32_t color = xh_status_rgb(xh_display_asleep, conn, stage,
+                                   (uint64_t)esp_timer_get_time() / 1000);
+    if (color == s_xh_rgb_committed) return;
+    esp_err_t err = led_strip_set_pixel(s_xh_rgb, 0, color >> 16,
+                                        (color >> 8) & 0xff, color & 0xff);
+    if (err == ESP_OK) err = led_strip_refresh(s_xh_rgb);
+    if (err == ESP_OK) {
+        s_xh_rgb_failed = false;
+        s_xh_rgb_committed = color;
+    } else if (!s_xh_rgb_failed) {
+        s_xh_rgb_failed = true;
+        ESP_LOGW(TAG, "XH RGB write failed: %s", esp_err_to_name(err));
+    }
+}
+#endif
+
 // The e-paper status screen's words, shortened to fit two 12-column lines.
 static const char *const OLED_LABELS[] = {
     [LED_STATE_BOOT]                     = "Starting",
@@ -828,8 +895,12 @@ static bool led_hw_init(void) {
         0x40,        // start line 0
         0x8D, 0x14,  // charge pump on
         0x20, 0x00,  // horizontal addressing
+#if CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306
+        0xA1, 0xC8, // common 0.96-inch module orientation
+#else
         0xA0,        // segment remap: SEG0 is column 0
         0xC0,        // COM scan normal
+#endif
         0xDA, 0x12,  // COM pins
         0x81, 0xCF,  // contrast
         0xD9, 0xF1,  // pre-charge period
@@ -850,6 +921,9 @@ static bool led_hw_init(void) {
     s_oled_dirty = true;
     oled_flush();
 
+#if CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306 && CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    xh_rgb_init();
+#endif
     ESP_LOGI(TAG, "LED status ready: " OLED_NAME " OLED (I2C 0x%02X, SDA=%d SCL=%d)",
              OLED_I2C_ADDR, OLED_PIN_SDA, OLED_PIN_SCL);
     return true;
@@ -1526,7 +1600,7 @@ static void led_hw_set_connected(void) {
 }
 #endif
 
-#if !CONFIG_HOMEHUB_LED_BACKEND_C3_SSD1306
+#if !CONFIG_HOMEHUB_LED_BACKEND_C3_SSD1306 && !CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306
 static void led_hw_set_title(const char *text) {
     (void)text;
 }
@@ -1765,7 +1839,23 @@ static void led_task(void *arg) {
         xSemaphoreTake(s_mutex, portMAX_DELAY);
         bool bench_due = s_bench && esp_timer_get_time() - s_bench_cue_us >= BENCH_CUE_US;
         xSemaphoreGive(s_mutex);
-#if CONFIG_HOMEHUB_LED_BACKEND_C3_SSD1306
+#if CONFIG_HOMEHUB_LED_BACKEND_C3_SSD1306 || CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306
+#if CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306 && CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+        if (!setup && !prompting && !s_cue_update &&
+            (state == LED_STATE_WS_CONNECTED || state == LED_STATE_WS_DISCONNECTED ||
+             state == LED_STATE_ERROR || state == LED_STATE_WIFI_CONNECTING)) {
+            xSemaphoreTake(s_mutex, portMAX_DELAY);
+            int volume = s_volume;
+            xSemaphoreGive(s_mutex);
+            xh_dashboard_render(state, volume);
+            xh_rgb_render(state, xh_draw.stage);
+            prompt_cue(false);
+            led_wait(150);
+            continue;
+        }
+        xh_dashboard_power(false); // Pairing/setup prompts always wake the panel.
+        xh_rgb_render(state, XH_IDLE);
+#endif
         // Words, not colours: no breathing or blinking to wait out, so a new state shows within one frame. A
         // confirm prompt takes its press once its words are on the panel: the update's own while it has the cue.
         if ((s_cue_update ? oled_show_update_prompt() : oled_show_state(state))
@@ -1895,6 +1985,9 @@ bool led_status_init(void) {
     s_mutex = xSemaphoreCreateMutex();
     if (!s_mutex) return false;
 
+#if CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306 && CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    xh_dash_options_init();
+#endif
     led_hw_set_color(COLOR_ORANGE);
     // 2026-09-20: increase margin; measured only 904 bytes free with a 2048-byte stack.
 #if CONFIG_HOMEHUB_LED_BACKEND_VOICE_RING || CONFIG_HOMEHUB_LED_BACKEND_RESPEAKER_LITE || CONFIG_HOMEHUB_LED_BACKEND_SATELLITE1
@@ -1959,6 +2052,9 @@ void led_status_show_volume(int percent) {
     s_volume = percent < 0 ? 0 : percent > 100 ? 100 : percent;
     s_volume_until = esp_timer_get_time() + VOICE_VOLUME_MS * 1000LL;
     xSemaphoreGive(s_mutex);
+#if CONFIG_HOMEHUB_LED_BACKEND_XH_S3E_SSD1306 && CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    xh_dash_volume_changed(percent < 0 ? 0 : percent > 100 ? 100 : percent);
+#endif
     if (s_task) xTaskNotifyGive(s_task);
 }
 

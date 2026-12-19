@@ -34,6 +34,9 @@ esp_err_t voice_player_init(void);
 // Start a new reply, stopping any playback still going. Playback starts once
 // enough is buffered, or at voice_player_end() if the reply is shorter.
 void voice_player_begin(void);
+// XH live board only: let a complete short reply start without ending the
+// continuous player, so later replies do not need stop/rebegin.
+void voice_player_release_prebuffer(void);
 // Blocks while the buffer is full. Fails once the reply has been stopped.
 esp_err_t voice_player_write(const int16_t *pcm, size_t samples);
 // No more audio for this reply; what is buffered still plays.
@@ -46,3 +49,6 @@ void voice_player_stop(void);
 bool voice_player_started(void);
 // Samples buffered and not yet sent to the speaker.
 size_t voice_player_queued(void);
+
+// Whole PCM samples that the single writer can enqueue without blocking.
+size_t voice_player_room(void);

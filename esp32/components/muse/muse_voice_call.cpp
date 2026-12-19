@@ -337,6 +337,11 @@ static size_t s_caption_visible;
 static uint32_t s_word_at, s_word_last_spoken;
 static int64_t s_word_changed_us, s_word_due_us, s_last_pcm_us, s_last_text_us;
 static bool s_caption_final, s_caption_started;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+/* Separate from transcript completion, which can arrive before reply audio. */
+static int64_t s_xh_response_done_us;
+static bool s_xh_saw_response_created;
+#endif
 /* Each group of eight transcript bytes carries a position in the 16 kHz
  * playback FIFO. An extra group covers an unaligned start after compaction. */
 static constexpr size_t CUE_BYTES = 8;
@@ -354,6 +359,10 @@ static void clear_captions()
     s_caption_size = s_caption_page = s_caption_read = s_caption_response = s_caption_skipped = 0;
     s_caption_due = s_word_due_us = 0;
     s_caption_started = s_caption_final = false;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    s_xh_response_done_us = 0;
+    s_xh_saw_response_created = false;
+#endif
     s_caption_visible = s_cue_origin = 0;
     s_word_last_spoken = s_word_at = s_spoken_frames.load();
     s_word_changed_us = now_us();
@@ -485,6 +494,29 @@ static void pump_caption(int64_t now)
     s_caption_page = from;
     s_caption_due = now + 160000;  /* keep the last word legible at a page break */
 }
+
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+static void pump_xh_reply_drained(int64_t now)
+{
+    if (s_ptt || s_call.state != MUSE_VC_LIVE || !s_xh_response_done_us || s_call.held) return;
+    // Ignore only trailing whitespace, which cannot emit another page.
+    bool still_buffered_caption = false;
+    for (size_t i = s_caption_read; i < s_caption_size; ++i) {
+        char c = s_caption_text[i];
+        if (c != ' ' && c != '\n' && c != '\t' && c != '\r') {
+            still_buffered_caption = true;
+            break;
+        }
+    }
+    // Audio can follow response.done. Wait a brief tail and an empty SDK FIFO;
+    // the voice task separately waits for the hardware playout to finish.
+    if (!still_buffered_caption && !xStreamBufferBytesAvailable(s_out)
+        && now - s_xh_response_done_us >= 250000 && now - s_last_pcm_us >= 250000
+        && emit(MUSE_VOICE_CALL_EV_REPLY_DRAINED, nullptr)) {
+        s_xh_response_done_us = 0;
+    }
+}
+#endif
 
 static void reply_caption(muse_vc_span_t raw, bool final)
 {
@@ -1215,6 +1247,9 @@ static void on_line(void *ctx, const char *line, size_t len)
         return;
     }
     bool before = s_call.state == MUSE_VC_LIVE;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    bool had_open_response = s_call.open_response[0] != 0;
+#endif
     bool was_speaking = s_call.speaking;
     char was_item[MUSE_VC_TURN_ID_MAX];
     strlcpy(was_item, s_call.speaking_item, sizeof(was_item));
@@ -1233,6 +1268,10 @@ static void on_line(void *ctx, const char *line, size_t len)
         s_caption_response = s_caption_size;
         s_caption_skipped = 0;
         s_caption_started = s_caption_final = false;
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+        s_xh_response_done_us = 0;
+        s_xh_saw_response_created = true;
+#endif
         if (!s_caption_size) {
             s_caption_due = 0;
             s_word_last_spoken = s_spoken_frames.load();
@@ -1289,6 +1328,15 @@ static void on_line(void *ctx, const char *line, size_t len)
         break;
     }
     take(muse_vc_call_event(&s_call, &ev, now));
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    if (before && !s_ptt && captions && ev.kind == MUSE_VC_EV_RESPONSE_DONE &&
+        ((had_open_response && !s_call.open_response[0]) ||
+         (!had_open_response && (!ev.mapper_response_id.p || !s_xh_saw_response_created)))) {
+        // The core validates a named response before clearing it; an older
+        // response finishing late must not start the current caption timer.
+        s_xh_response_done_us = now;
+    }
+#endif
     if (was_speaking && !s_call.speaking && ev.kind == MUSE_VC_EV_HOLD) {
         strlcpy(s_fence_item, was_item, sizeof(s_fence_item));   /* a server hold only stops tracking the speech */
         s_fence_held = true;
@@ -1731,6 +1779,9 @@ static bool poll_once(void)
         }
     }
     pump_caption(now_us());
+#if CONFIG_HOMEHUB_VOICE_BOARD_XH_S3E_AI
+    pump_xh_reply_drained(now_us());
+#endif
     bool ok = pump_mic(now_us());
     publish();
     return ok;

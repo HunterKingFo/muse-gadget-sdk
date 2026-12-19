@@ -1,0 +1,3 @@
+# v9: the XH driver aligns completed speaker data to the captured DMA frame.
+# Do not insert v8's extra 20 ms, which over-delays an already aligned reference.
+CONFIG_MUSE_VOICE_AEC_REF_DELAY_CHUNKS=0
