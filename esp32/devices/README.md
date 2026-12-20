@@ -25,6 +25,12 @@ the default and needs no overlay.
 Every board pairs with the Muse app, joins your Wi-Fi, and holds an encrypted
 session to Muse. The rest depends on the hardware.
 
+## Community ports in this fork
+
+- [XH-S3E-AI V1.0](../XH-S3E-V11.md): ESP32-S3, 16 MB Flash / 8 MB PSRAM,
+  0.96-inch 128×64 SSD1306 OLED. With ESP-IDF loaded, use
+  `tools/board.sh xh-s3e-ai build` from `esp32/`. This is not a Meta-supported board.
+
 ## Supported devices
 
 | Board | Chip | Display | Flash / PSRAM | Reference | Product page |

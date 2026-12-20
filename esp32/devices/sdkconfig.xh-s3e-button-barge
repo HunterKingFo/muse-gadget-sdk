@@ -1,3 +1,4 @@
 # Apply after xh-s3e-wakecall. Keep "Hey Muse" for standby-to-call only.
 # Reply interruption uses the volume chord; no playback keyword or auto-duck.
 # CONFIG_MUSE_VOICE_SOFTWARE_AEC is not set
+CONFIG_MUSE_DEVICE_GUIDE="devices/guides/xh-s3e-ai.md"

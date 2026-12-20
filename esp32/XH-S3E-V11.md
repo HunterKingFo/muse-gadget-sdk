@@ -1,6 +1,6 @@
 # Muse OLED for XH-S3E-AI V1.0
 
-這是基於 [Meta Muse Gadget SDK](https://github.com/meta/muse-gadget-sdk) 的社群移植，不是 Meta 官方支援板型。以 SDK commit `4d8eda8a` 為基礎。v11 保留熄屏後的「Hey Muse」待命喚醒，Muse 回話時只用音量鍵組合打斷，不啟用播放中的喚醒詞偵測或自動降音。
+這是基於 [Meta Muse Gadget SDK](https://github.com/meta/muse-gadget-sdk) 的社群移植，不是 Meta 官方支援板型。最初以 SDK commit `4d8eda8a` 為基礎；此公開分支後續在 `bb879f5` 合併上游 `31cc6f6`。原 v11 的實機經驗不等於本次合併後的版本已上板驗證。v11 保留熄屏後的「Hey Muse」待命喚醒，Muse 回話時只用音量鍵組合打斷，不啟用播放中的喚醒詞偵測或自動降音。
 
 ## 已實測硬體
 
@@ -22,7 +22,9 @@
 | BOOT 短按 | 開始或結束即時語音 |
 | 待命時長按 BOOT | 錄語音記事，放開送出 |
 | Muse 回話時同按音量 ＋／－ 約 0.7 秒 | 停止當前回覆，不掛斷，可以接著說 |
-| 待命時同按音量 ＋／－ 約 0.7 秒 | 回看上一則字幕 |
+| 待命時同按音量 ＋／－ 約 0.7 秒 | 開關上一則字幕回看；回看中用音量鍵翻頁 |
+| 短按音量 ＋／－ | 調整喇叭音量，每次 5% |
+| 長按音量 ＋／－ 約 0.8 秒（各自操作） | ＋ 切換 OLED 常亮／自動熄屏；－ 切換喇叭靜音／恢復，並不關麥克風 |
 | USB 主控台 `>wake.on`／`>wake.off` | 開關待命喚醒；`>wake` 查狀態；RST 不會改變設定 |
 
 OLED 顯示連線、聆聽、思考、回覆等狀態，也支援繁簡中文字幕和分頁。
@@ -32,12 +34,11 @@ OLED 顯示連線、聆聽、思考、回覆等狀態，也支援繁簡中文字
 使用 ESP-IDF 6.0.3，載入工具鏈後，從 repo 的 `esp32/` 目錄執行：
 
 ```sh
-build="$PWD/build-xh-v11"
-idf.py -B "$build" -D IDF_TARGET=esp32s3 -D SDKCONFIG="$build/sdkconfig" \
-  '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;devices/sdkconfig.xh-s3e-voice;devices/sdkconfig.muse-wakeword;devices/sdkconfig.xh-s3e-wakecall;devices/sdkconfig.xh-s3e-button-barge' \
-  -D PROJECT_VER=1.0.0+xh-ui11 build
+tools/board.sh xh-s3e-ai build
 ```
+
+產物在 `build-xh-s3e-ai/`。入口只建置，不會燒錄，也不會讀取個人的 SDK Token 設定。裝置向 Muse 提供的能力說明另見[專用 guide](devices/guides/xh-s3e-ai.md)。
 
 原小智板首次安裝前應先保留自己的原始 Flash 備份，並依同一次建置產生的分割表及燒錄參數安裝；只更新 App 的方式不適用空白板或原廠小智分割表。已使用本移植版的板子，更新前先確認目前的 App 槽和分割表，不要整片擦除。
 
-每位使用者以自己的 Muse 帳號及 SDK Token 配對。不要把 Token、Wi-Fi 密碼或 Flash 備份放進公開 repo。上游 SDK 授權與第三方字型授權分開保留。
+每位使用者以自己的 Muse 帳號及 SDK Token 配對。待命喚醒沒有聲紋辨識；不想讓旁人喚醒時，可用 USB 的 `>wake.off` 關閉。不要把 Token、Wi-Fi 密碼或 Flash 備份放進公開 repo。上游 SDK 授權與第三方字型授權分開保留。

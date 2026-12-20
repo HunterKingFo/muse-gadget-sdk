@@ -18,6 +18,7 @@
 #
 # Usage: board.sh BOARD [build|flash|monitor|flash-monitor] [PORT]
 #
+#   xh-s3e-ai  XH-S3E-AI V1.0 community port (build only; see XH-S3E-V11.md)
 #   devkit     ESP32-C5 DevKitC-1 (status LED, no display)
 #   ideaspark  ideaspark ESP32 with a 1.9 inch ST7789 display
 #   c3-oled-042
@@ -68,7 +69,7 @@
 set -euo pipefail
 umask 077   # build-<board>/sdkconfig and the build hold the SDK token: private
 
-usage() { sed -n '16,67p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '16,68p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 [ $# -ge 1 ] || usage 2
 case "$1" in -h|--help) usage ;; esac
@@ -78,9 +79,19 @@ PORT="${3:-}"
 
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEFAULTS="sdkconfig.defaults"
+VERSION_ARGS=()
 
 # Board: target, overlay (loaded last) and the ports its USB bridge shows up as.
 case "$BOARD" in
+  xh-s3e-ai)
+    [ "$ACTION" = build ] || {
+      echo "error: xh-s3e-ai is build-only; see XH-S3E-V11.md for flashing and updates" >&2
+      exit 2
+    }
+    TARGET=esp32s3
+    DEFAULTS="$DEFAULTS;devices/sdkconfig.xh-s3e-voice;devices/sdkconfig.muse-wakeword;devices/sdkconfig.xh-s3e-wakecall;devices/sdkconfig.xh-s3e-button-barge"
+    VERSION_ARGS=(-DPROJECT_VER=1.0.0+xh-ui11.1)
+    ;;
   devkit)
     TARGET=esp32c5
     PORTS="/dev/cu.usbmodem* /dev/ttyACM*"
@@ -205,6 +216,7 @@ BUILD_DIR="$PROJECT/build-$BOARD"
 # keeps the token it was configured with, so one that isn't the file's is
 # dropped first: a changed or removed file is what the next build takes.
 TOKEN_FILE="${MUSE_SDK_TOKEN_FRAGMENT-$HOME/.config/muse-gadgets/sdkconfig.sdk_token}"
+[ "$BOARD" != xh-s3e-ai ] || TOKEN_FILE=""   # Provision individually over USB, not in the firmware.
 case "$TOKEN_FILE" in ""|/*) ;; *) TOKEN_FILE="$PWD/$TOKEN_FILE" ;; esac
 [ -f "$TOKEN_FILE" ] || TOKEN_FILE=""
 case "$TOKEN_FILE" in *";"*) echo "error: a ';' in $TOKEN_FILE would split SDKCONFIG_DEFAULTS" >&2; exit 1 ;; esac
@@ -218,7 +230,7 @@ if [ -f "$BUILD_DIR/sdkconfig" ] && [ "$(grep -m1 '^CONFIG_GADGET_SDK_TOKEN=' "$
 fi
 cd "$PROJECT"
 IDF=(idf.py -B "$BUILD_DIR" -DIDF_TARGET="$TARGET" -DSDKCONFIG="$BUILD_DIR/sdkconfig"
-  -DSDKCONFIG_DEFAULTS="$DEFAULTS" ${PORT_ARGS[@]+"${PORT_ARGS[@]}"})
+  -DSDKCONFIG_DEFAULTS="$DEFAULTS" ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"} ${PORT_ARGS[@]+"${PORT_ARGS[@]}"})
 # Build output is passed through with any token masked; the monitor keeps the
 # terminal (the firmware never logs the token).
 mask() { sed -E 's/mgst_[A-Za-z0-9_-]{6,}/mgst_<masked>/g'; }
